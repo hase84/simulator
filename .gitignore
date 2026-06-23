@@ -1,0 +1,21 @@
+# Build artifacts
+/build/
+/CMakeFiles
+/CMakeCache.txt
+/cmake_install.cmake
+/Makefile
+/*.cmake
+/*.sln
+/*.vcxproj*
+
+# Editor files
+/.vscode/
+*.user
+*.userosscache
+*.suo
+*.ipch
+*.pdb
+*.obj
+*.o
+*.exe
+*.log

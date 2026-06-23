@@ -1,0 +1,126 @@
+cmake_minimum_required(VERSION 3.20)
+project(w32dl1414_sim LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(BUILD_TESTS "Build tests" OFF)
+
+add_library(slave_core
+    src/slave/engine.cpp
+    src/slave/firmware.cpp
+    src/slave/protocol.cpp
+    src/slave/ram.cpp
+    src/slave/request.cpp
+    src/slave/response.cpp
+    src/slave/slave_runtime.cpp
+    src/slave/transport.cpp
+)
+
+target_include_directories(slave_core
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/slave
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/adapters
+)
+
+add_library(simcore
+    src/simulator/simcore.cpp
+)
+
+target_include_directories(simcore
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/simulator
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/slave
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/adapters
+)
+
+target_link_libraries(simcore
+    PUBLIC
+        slave_core
+)
+
+add_library(debug_tools
+    src/debug/debug_io.cpp
+    src/debug/slavedebugger.cpp
+)
+
+target_include_directories(debug_tools
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/slave
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/simulator
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/adapters
+)
+
+target_link_libraries(debug_tools
+    PUBLIC
+        slave_core
+)
+
+add_library(adapters
+    src/adapters/virt_hal.cpp
+    src/adapters/virt_i2c.cpp
+)
+
+target_include_directories(adapters
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/adapters
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/slave
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/simulator
+)
+
+target_link_libraries(adapters
+    PUBLIC
+        slave_core
+)
+
+add_executable(simulator_app
+    src/main.cpp
+)
+
+target_include_directories(simulator_app
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/simulator
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/slave
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/debug
+        ${CMAKE_CURRENT_SOURCE_DIR}/include/adapters
+)
+
+target_link_libraries(simulator_app
+    PRIVATE
+        simcore
+        debug_tools
+        adapters
+        slave_core
+)
+
+if(MSVC)
+    target_compile_options(slave_core PRIVATE /W4)
+    target_compile_options(simcore PRIVATE /W4)
+    target_compile_options(debug_tools PRIVATE /W4)
+    target_compile_options(adapters PRIVATE /W4)
+    target_compile_options(simulator_app PRIVATE /W4)
+else()
+    target_compile_options(slave_core PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(simcore PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(debug_tools PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(adapters PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(simulator_app PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+if(BUILD_TESTS)
+    enable_testing()
+endif()
