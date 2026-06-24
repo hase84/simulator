@@ -70,3 +70,5 @@ void debug_flush(void);
 
 const char* debug_opcode_name(uint8_t opcode);
 
+typedef void (*DebugLogHookFn)(const LogEntry& entry);
+extern DebugLogHookFn g_debug_log_hook;

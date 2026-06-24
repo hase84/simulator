@@ -4,6 +4,8 @@
 #include "simcore.h"
 #include "uistate.h"
 
+struct LogEntry;
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -14,6 +16,7 @@
 class SlaveDebugger final : public ISimTraceSink {
 public:
     SlaveDebugger();
+    ~SlaveDebugger();
 
     void set_slave_ram(const void* ram, size_t size);
     void set_slave_running(bool running);
@@ -25,6 +28,7 @@ public:
     void push_log_line(const char* line);
 
     UiTickFrame last_frame() const;
+    std::vector<UiTickFrame> drain_frames();
 
     void on_tick_begin(uint64_t tick) override;
     void on_step(uint64_t tick) override;
@@ -71,14 +75,21 @@ private:
     mutable UiTickFrame frame_;
     mutable std::mutex frame_mutex_;
     std::vector<UiLogEntry> tick_logs_;
-    std::vector<UiRamChangeEntry> ram_changes_; // Added this member
+    std::vector<UiRamChangeEntry> ram_changes_;
+    std::vector<UiTickFrame> queued_frames_;
     std::vector<std::string> ignored_segments_;
     std::vector<std::string> ignored_registers_;
     bool pause_on_next_change_ = false;
     std::function<void()> on_pause_request_;
 
+    uint32_t last_processed_seq_ = 0;
+    bool has_processed_any_ = false;
+    void handle_log_hook(const LogEntry& e);
+    void process_single_log_and_snapshot(const UiLogEntry& entry);
+
     void ensure_entries();
     void snapshot_ram();
     bool entry_changed(const Entry& e) const;
     std::string format_value(const Entry& e) const;
+    void process_current_state(uint64_t tick);
 };

@@ -7,6 +7,7 @@
 
 struct UiLogEntry {
     uint64_t seq = 0;
+    uint64_t source_frame_index = 0;  // frame_index of the UiTickFrame that captured this log
     uint32_t tick = 0;
     uint32_t thread_id = 0;
     uint8_t level = 0;
@@ -60,6 +61,8 @@ struct UiTickFrame {
     double slave_actual_hz = 0.0;
     double delay_ratio = 1.0;
     uint8_t dip_switches = 0;
+    bool sda_pin = false;
+    bool scl_pin = false;
     double ui_fps = 0.0;
     double sim_tick_hz = 0.0;
     double ms_ratio = 1.0;

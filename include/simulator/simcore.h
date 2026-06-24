@@ -60,6 +60,8 @@ public:
     uint64_t current_tick() const;
     uint64_t steps_executed() const;
     TimingSnapshot timing_snapshot() const;
+    bool get_sda_pin() const;
+    bool get_scl_pin() const;
 
 private:
     void slave_loop();

@@ -44,6 +44,14 @@ W32DL1414_STATIC_ASSERT(sizeof(w32dl1414_request_view_t) == W32DL1414_SEG_REQUES
 
 typedef struct W32DL1414_PACKED {
     uint8_t status;
+    uint8_t current_index;
+    uint8_t budget;
+    uint8_t completion_percent;
+    uint8_t opcode;
+    uint8_t req_id;
+    uint8_t mutation_len;
+    uint8_t mutation_pos;
+    uint8_t clear_char;
 } w32dl1414_engine_view_t;
 W32DL1414_STATIC_ASSERT(sizeof(w32dl1414_engine_view_t) == W32DL1414_SEG_ENGINE_SIZE, engine_view_size_mismatch);
 
@@ -55,6 +63,7 @@ typedef struct W32DL1414_PACKED {
     uint8_t cursor_blink_freq_10ms;
     uint8_t cursor_blink_flag;
     uint8_t dirty_cells;
+    uint8_t end_of_display;
     uint8_t display_segment[128u];
 } w32dl1414_vram_view_t;
 W32DL1414_STATIC_ASSERT(sizeof(w32dl1414_vram_view_t) == W32DL1414_SEG_VRAM_SIZE, vram_view_size_mismatch);

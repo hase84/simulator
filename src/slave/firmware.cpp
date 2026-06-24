@@ -39,8 +39,5 @@ void loop()
     //     vram_flush_to_hardware();
     // }
     
-    // Der Auto-Flush gehört in die Haupt-Loop, damit er auch ohne Engine-Aktivität funktioniert.
-    if (vram_view && vram_view->display_refresh_mode == W32DL1414_REFRESH_MODE_AUTO) {
-        vram_flush_to_hardware();
-    }
+    // Auto-Flush is now handled step-by-step inside engine_tick() rather than instantly here.
 }

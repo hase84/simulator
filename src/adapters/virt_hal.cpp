@@ -1,6 +1,8 @@
 #include "virt_hal.h"
 #include "simdisplay.h"
 #include <cstdint>
+#include <thread>
+#include <chrono>
 
 namespace {
     static uint8_t g_dip_switches = 0x00;

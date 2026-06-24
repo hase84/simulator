@@ -4,20 +4,53 @@
 #include "debug_macros.h"
 #include "ram.h"
 #include "slave_runtime.h"
+#include "transport.h"
 
 #include <chrono>
 #include <algorithm>
 #include <thread>
+#include <atomic>
+#include <cstdio>
 
 extern uint64_t g_simulated_time_ms;
 
+static SimCore* g_active_simcore = nullptr;
+
+extern "C" void sim_run_steps(uint32_t count) {
+    if (g_active_simcore) {
+        for (uint32_t i = 0; i < count; ++i) {
+            g_active_simcore->step();
+        }
+    }
+}
+
+extern "C" bool sim_is_paused(void) {
+    return g_active_simcore ? g_active_simcore->is_paused() : false;
+}
+
+extern "C" void sim_set_paused(bool paused) {
+    if (g_active_simcore) {
+        g_active_simcore->set_paused(paused);
+    }
+}
+
+extern "C" uint32_t sim_get_clock_khz(void) {
+    return g_active_simcore ? g_active_simcore->slave_clock_khz() : 8000;
+}
+
 SimCore::SimCore() : cfg_{} {}
 SimCore::SimCore(Config cfg) : cfg_(cfg) {}
-SimCore::~SimCore() { stop(); }
+SimCore::~SimCore() {
+    stop();
+    if (g_active_simcore == this) {
+        g_active_simcore = nullptr;
+    }
+}
 
 void SimCore::set_trace_sink(ISimTraceSink* sink) { trace_ = sink; }
 
 bool SimCore::init() {
+    g_active_simcore = this;
     if (cfg_.clock_hz == 0u) {
         cfg_.clock_hz = cfg_.slave_clock_khz * 1000u;
     } else if (cfg_.slave_clock_khz == 0u) {
@@ -86,6 +119,17 @@ void SimCore::tick_once() {
 
 void SimCore::step() {
     if (!initialized_) return;
+
+    extern std::atomic<bool> g_master_sda;
+    extern std::atomic<bool> g_master_scl;
+
+    bool sda_bus = g_master_sda.load() && transport_get_sda_drive();
+    bool scl_bus = g_master_scl.load();
+
+    // Removed verbose STEP printf to prevent standard output flooding and extreme performance slowdown.
+
+    transport_handle_pin_change(sda_bus, scl_bus);
+
     slave_step_once();
     ++steps_executed_;
 }
@@ -134,6 +178,22 @@ uint64_t SimCore::current_tick() const { return current_tick_; }
 uint64_t SimCore::steps_executed() const { return steps_executed_; }
 SimCore::TimingSnapshot SimCore::timing_snapshot() const { return timing_snapshot_; }
 
+bool SimCore::get_sda_pin() const {
+    extern std::atomic<bool> g_master_sda;
+    return g_master_sda.load() && transport_get_sda_drive();
+}
+
+bool SimCore::get_scl_pin() const {
+    extern std::atomic<bool> g_master_scl;
+    return g_master_scl.load();
+}
+
+static std::atomic<bool> g_slave_loop_stepping{false};
+
+extern "C" bool sim_is_stepping(void) {
+    return g_slave_loop_stepping.load();
+}
+
 void SimCore::slave_loop() {
     using namespace std::chrono;
     auto next_tick_time = steady_clock::now();
@@ -143,8 +203,11 @@ void SimCore::slave_loop() {
     uint64_t perf_start_tick = current_tick_;
 
     while (running_.load()) {
+        g_slave_loop_stepping.store(true);
         if (paused_.load()) {
+            g_slave_loop_stepping.store(false);
             if (step_requested_.exchange(false)) {
+                g_slave_loop_stepping.store(true);
                 // Im Pausenmodus führen wir bei F10 nur einen einzelnen 
                 // Zyklus (Step) aus, keinen ganzen Millisekunden-Tick.
                 if (trace_) trace_->on_tick_begin(current_tick_);
@@ -153,6 +216,7 @@ void SimCore::slave_loop() {
                     trace_->on_step(current_tick_);
                     trace_->on_tick_end(current_tick_);
                 }
+                g_slave_loop_stepping.store(false);
                 next_tick_time = std::chrono::steady_clock::now();
             }
             std::this_thread::sleep_for(10ms);
@@ -160,6 +224,7 @@ void SimCore::slave_loop() {
         }
 
         tick_once();
+        g_slave_loop_stepping.store(false);
         ++current_tick_;
         g_simulated_time_ms = current_tick_;
 

@@ -18,6 +18,7 @@
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
 #include <ftxui/dom/elements.hpp>
+#include <ftxui/screen/terminal.hpp>
 
 using namespace ftxui;
 
@@ -276,6 +277,12 @@ Element render_vram_pane(const UiTickFrame& frame) {
     }
 
     Elements top_header;
+    char ctx_buf[128];
+    std::snprintf(ctx_buf, sizeof(ctx_buf), "Snapshot ID: %llu | Tick: %llu", (unsigned long long)frame.frame_index, (unsigned long long)frame.tick);
+    top_header.push_back(hbox({
+        text("CONTEXT: ") | bold | color(Color::Yellow),
+        text(ctx_buf) | color(Color::Cyan) | bold
+    }));
     top_header.push_back(hbox({
         text("VRAM CTRL: ") | dim | bold,
         text("REFRESH: ") | dim,
@@ -418,7 +425,7 @@ Element render_vram_pane(const UiTickFrame& frame) {
 
 }  // namespace
 
-Element FtxuiDashboard::render_logs_pane(const std::vector<UiLogEntry>& logs, float scroll_y, const std::string& filter) {
+Element FtxuiDashboard::render_logs_pane(const std::vector<UiLogEntry>& logs, const std::string& filter) {
     Elements static_lines;
 
     // Header Zeile für die tabellarische Darstellung
@@ -444,6 +451,7 @@ Element FtxuiDashboard::render_logs_pane(const std::vector<UiLogEntry>& logs, fl
         return vbox({vbox(std::move(static_lines)), vbox(std::move(log_lines)) | flex}) | flex;
     }
 
+    int display_count = 0;
     for (const auto& log : logs) {
         if (!filter.empty() && log.component != filter) continue;
 
@@ -496,12 +504,28 @@ Element FtxuiDashboard::render_logs_pane(const std::vector<UiLogEntry>& logs, fl
             default:        break;
         }
 
+        if (display_count == log_scroll_line_) {
+            line = line | focus;
+        }
+
         log_lines.push_back(line);
+        display_count++;
+    }
+
+    if (!log_auto_scroll_ && log_scroll_line_ >= display_count - 1) {
+        log_auto_scroll_ = true;
+    }
+    if (log_auto_scroll_) {
+        log_scroll_line_ = display_count > 0 ? display_count - 1 : 0;
+    } else {
+        if (log_scroll_line_ < 0) {
+            log_scroll_line_ = 0;
+        }
     }
 
     return vbox({
         vbox(std::move(static_lines)),
-        vbox(std::move(log_lines)) | focusPositionRelative(0, scroll_y) | vscroll_indicator | yframe | flex
+        vbox(std::move(log_lines)) | vscroll_indicator | yframe | flex
     }) | flex;
 }
 
@@ -511,46 +535,8 @@ Element FtxuiDashboard::render_logs_pane(const std::vector<UiLogEntry>& logs, fl
 
 
 Element FtxuiDashboard::render_engine_flow_pane(const UiTickFrame& frame, const std::vector<UiLogEntry>& logs) {
-    // 1. Extrahiere die letzten 5 Schritte mit [STEP] aus den Logs
-    std::vector<FlowStep> steps;
-    for (const auto& log : logs) {
-        if (log.text.rfind("[STEP] ", 0) == 0) {
-            std::string step_text = log.text.substr(7);
-            std::string layer_name = "UNKNOWN";
-            std::string detail = step_text;
-            Color col = Color::White;
-            
-            if (step_text.find("Layer 1 (RECEIVE)") != std::string::npos) {
-                layer_name = "RECEIVE";
-                col = Color::Cyan;
-            } else if (step_text.find("Layer 2 (PROCESS)") != std::string::npos) {
-                layer_name = "PROCESS";
-                col = Color::Yellow;
-            } else if (step_text.find("Layer 4 (RESPONSE)") != std::string::npos) {
-                layer_name = "RESPONSE";
-                col = Color::Magenta;
-            } else if (step_text.find("Layer 5 (DELIVER)") != std::string::npos) {
-                layer_name = "DELIVER";
-                col = Color::Green;
-            }
-            
-            size_t colon_pos = step_text.find("): ");
-            if (colon_pos != std::string::npos) {
-                detail = step_text.substr(colon_pos + 3);
-            }
-            
-            FlowStep s;
-            s.tick = log.tick;
-            s.layer = layer_name;
-            s.detail = detail;
-            s.color = col;
-            steps.push_back(s);
-        }
-    }
-    
-    if (steps.size() > 5) {
-        steps.erase(steps.begin(), steps.begin() + (steps.size() - 5));
-    }
+    // 1. Extrahiere die letzten 15 Schritte mit [STEP] aus den Logs
+    std::vector<FlowStep> steps = get_flow_steps(logs);
     
     // Status Header Markers
     uint8_t live_req_state = get_cell_u8(frame, "REQUEST", "STATE", 0);
@@ -573,8 +559,8 @@ Element FtxuiDashboard::render_engine_flow_pane(const UiTickFrame& frame, const 
                     (live_req_state >= 6) ? make_marker("ERR ", Color::Red) :
                     make_marker(" ── ", Color::GrayDark);
     Element eng_m = (live_eng_status == 1) ? make_marker(" OK ", Color::Green) :
-                    (live_eng_status == 2) ? make_marker("BUSY", Color::Yellow) :
-                    (live_eng_status == 3) ? make_marker("ERR ", Color::Red) :
+                    (live_eng_status >= 2 && live_eng_status <= 5) ? make_marker("BUSY", Color::Yellow) :
+                    (live_eng_status == 6) ? make_marker("ERR ", Color::Red) :
                     make_marker(" ── ", Color::GrayDark);
     Element rsp_m = (live_res_state == 1) ? make_marker(" OK ", Color::Green) :
                     (live_res_state >= 2 && live_res_state <= 4) ? make_marker("BUSY", Color::Magenta) :
@@ -600,32 +586,54 @@ Element FtxuiDashboard::render_engine_flow_pane(const UiTickFrame& frame, const 
         step_elements.push_back(text("(no state transitions logged yet)") | dim | center);
     } else {
         auto make_arrow = [](bool completed) {
-            return text(" ──> ") | color(completed ? Color::Green : Color::GrayLight) | bold;
+            return text(" ──➤ ") | bold | color(completed ? Color::Green : Color::GrayLight) | center | size(HEIGHT, EQUAL, 4);
         };
+
+        uint64_t first_tick = steps[0].tick;
+        double tick_hz = frame.sim_tick_hz > 0 ? frame.sim_tick_hz : 1000.0;
 
         for (size_t i = 0; i < steps.size(); ++i) {
             const auto& s = steps[i];
             
+            // Calculate relative timeline offset starting from first step (i=0)
+            std::string time_str = "+0 ms";
+            if (i > 0 && s.tick >= first_tick) {
+                uint64_t diff_ticks = s.tick - first_tick;
+                double rel_ms = (double)diff_ticks * (1000.0 / tick_hz);
+                if (rel_ms < 1.0) {
+                    double rel_us = rel_ms * 1000.0;
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "+%.1f us", rel_us);
+                    time_str = buf;
+                } else {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "+%.1f ms", rel_ms);
+                    time_str = buf;
+                }
+            }
+
             bool is_selected = (static_cast<int>(i) == flow_selected_step_ && focused_panel_ == FocusedPanel::RequestFlow);
             Color border_col = is_selected ? Color::Yellow : s.color;
             
+            std::string title_text = s.layer + " (" + time_str + ")";
+            std::string detail_text = s.detail;
+            if (detail_text.length() > 22) {
+                detail_text = detail_text.substr(0, 19) + "...";
+            }
+
             auto box = vbox({
-                text(s.layer) | bold | center | (is_selected ? inverted : ftxui::nothing) | color(s.color),
-                separator(),
-                paragraph(s.detail) | center | dim,
-                separator() | dim,
-                text("TICK: " + std::to_string(s.tick)) | center | dim
-            }) | size(WIDTH, EQUAL, 24) | size(HEIGHT, EQUAL, 7) | border | color(border_col);
+                text(title_text) | bold | center | (is_selected ? inverted : ftxui::nothing) | color(s.color),
+                text(detail_text) | center | dim
+            }) | border | size(WIDTH, EQUAL, 24) | size(HEIGHT, EQUAL, 4) | color(border_col);
             
             if (i > 0) {
                 step_elements.push_back(make_arrow(true));
             }
             step_elements.push_back(box);
         }
-        step_elements.push_back(filler());
     }
 
-    auto flowchart = hbox(std::move(step_elements));
+    auto flowchart = hflow(std::move(step_elements));
 
     std::string details_title = "STAGE DETAILS";
     Elements details_content;
@@ -639,9 +647,10 @@ Element FtxuiDashboard::render_engine_flow_pane(const UiTickFrame& frame, const 
         details_title = "DETAILS: " + s.layer + " (TICK " + std::to_string(s.tick) + ")";
         details_content.push_back(hbox({ text("Layer:        ") | bold, text(s.layer) | color(s.color) | bold }));
         details_content.push_back(hbox({ text("Tick:         ") | bold, text(std::to_string(s.tick)) }));
+        details_content.push_back(hbox({ text("Loaded Snap:  ") | bold, text("ID=" + std::to_string(frame.frame_index) + " (Tick " + std::to_string(frame.tick) + ")") | color(Color::Yellow) | bold }));
         details_content.push_back(hbox({ text("Transition:   ") | bold, text(s.detail) | color(Color::Cyan) }));
         
-        if (s.layer == "DELIVER") {
+        if (s.layer == "TRANSPORT") {
             uint64_t block_us = virt_i2c_get_last_block_us();
             Color time_color = (block_us > 2000) ? Color::Red : Color::Green;
             details_content.push_back(hbox({
@@ -653,7 +662,7 @@ Element FtxuiDashboard::render_engine_flow_pane(const UiTickFrame& frame, const 
         details_content.push_back(text("(select a box using Arrow keys to see details here)") | dim);
     }
     
-    auto details_box = window(text(" " + details_title + " ") | bold | color(Color::Yellow), vbox(std::move(details_content))) | flex;
+    auto details_box = window(text(" " + details_title + " ") | bold | color(Color::Yellow), vbox(std::move(details_content))) | size(HEIGHT, EQUAL, 7);
 
     return vbox(
         header_line,
@@ -746,7 +755,7 @@ std::vector<std::vector<FtxuiDashboard::ConfigGridItem>> FtxuiDashboard::build_c
     return cols;
 }
 
-Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame, float scroll_y) {
+Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame) {
     if (focused_panel_ == FocusedPanel::MemoryMapConfig) {
         auto grid_cols = build_config_grid(frame);
         Elements cols;
@@ -755,7 +764,7 @@ Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame
             "SYSTEM", "TRANSPORT", "REQUEST", "ENGINE", "VRAM", "RESPONSE", "LOG TAGS", "LOG MODULES"
         };
         static const Color col_colors[] = {
-            Color::White, Color::Cyan, Color::Green, Color::Yellow, Color::Blue, Color::Magenta, Color::Red, Color::GrayLight
+            Color::White, Color::Green, Color::Cyan, Color::Yellow, Color::Blue, Color::Magenta, Color::Red, Color::GrayLight
         };
 
         for (int col_idx = 0; col_idx < 8; ++col_idx) {
@@ -795,6 +804,12 @@ Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame
             }) | flex);
         }
 
+        float scroll_y = 0.0f;
+        int col_size = (int)grid_cols[config_col_].size();
+        if (col_size > 1) {
+            scroll_y = (float)config_row_ / (float)(col_size - 1);
+        }
+
         auto columns = hbox(std::move(cols)) | focusPositionRelative(0, scroll_y) | vscroll_indicator | yframe | flex;
         return columns;
     }
@@ -829,8 +844,8 @@ Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame
 
         Color seg_color = Color::White;
         if (seg.name == "SYSTEM") seg_color = Color::White;
-        else if (seg.name == "TRANSPORT") seg_color = Color::Cyan;
-        else if (seg.name == "REQUEST") seg_color = Color::Green;
+        else if (seg.name == "TRANSPORT") seg_color = Color::Green;
+        else if (seg.name == "REQUEST") seg_color = Color::Cyan;
         else if (seg.name == "ENGINE") seg_color = Color::Yellow;
         else if (seg.name == "VRAM") seg_color = Color::Blue;
         else if (seg.name == "RESPONSE") seg_color = Color::Magenta;
@@ -844,7 +859,7 @@ Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame
         Elements cell_elements;
         for (size_t row_idx = 0; row_idx < seg.cells.size(); ++row_idx) {
             const auto& cell = seg.cells[row_idx];
-            bool is_selected = (focused_panel_ == FocusedPanel::MemoryMap && (int)i == mem_map_col_ && (int)row_idx == mem_map_row_);
+            bool is_selected = ((focused_panel_ == FocusedPanel::MemoryMap || focused_panel_ == FocusedPanel::RequestFlow) && (int)i == mem_map_col_ && (int)row_idx == mem_map_row_);
             
             bool is_changed = false;
             std::string val = get_buffer_val_with_changes(seg.name + "." + cell.reg, cell.value, is_changed);
@@ -860,12 +875,19 @@ Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame
             }
             
             if (is_selected) {
-                entry_el = entry_el | bold | color(Color::Yellow) | inverted;
+                if (focused_panel_ == FocusedPanel::RequestFlow) {
+                    entry_el = entry_el | bold | color(Color::Cyan) | inverted | focus;
+                } else {
+                    entry_el = entry_el | bold | color(Color::Yellow) | inverted | focus;
+                }
             }
             cell_elements.push_back(entry_el);
         }
 
-        auto details_box = window(text(" " + seg.name + " SEGMENT ") | bold, vbox(std::move(cell_elements))) | color(seg_color);
+        auto details_box = window(
+            text(" " + seg.name + " SEGMENT ") | bold, 
+            vbox(std::move(cell_elements)) | vscroll_indicator | yframe | flex
+        ) | color(seg_color);
 
         cols.push_back(vbox({
             block_el,
@@ -873,12 +895,176 @@ Element FtxuiDashboard::render_memory_map_block_diagram(const UiTickFrame& frame
         }) | flex);
     }
 
-    auto columns = hbox(std::move(cols)) | focusPositionRelative(0, scroll_y) | vscroll_indicator | yframe | flex;
-    return columns;
+    char ctx_buf[128];
+    std::snprintf(ctx_buf, sizeof(ctx_buf), "Snapshot ID: %llu | Tick: %llu", (unsigned long long)frame.frame_index, (unsigned long long)frame.tick);
+    auto columns = hbox(std::move(cols)) | flex;
+    return vbox({
+        hbox({
+            text("CONTEXT: ") | bold | color(Color::Yellow),
+            text(ctx_buf) | color(Color::Cyan) | bold
+        }),
+        separator(),
+        columns
+    });
 }
 
-FtxuiDashboard::FtxuiDashboard() = default;
+FtxuiDashboard::FtxuiDashboard() {
+    register_observe_states_["VRAM.CURSOR_BLINK_FLAG"] = false;
+}
+
 FtxuiDashboard::~FtxuiDashboard() = default;
+
+std::vector<FtxuiDashboard::FlowStep> FtxuiDashboard::get_flow_steps(const std::vector<UiLogEntry>& logs) const {
+    std::vector<FlowStep> raw_steps;
+    for (const auto& log : logs) {
+        if (log.text.rfind("[STEP] ", 0) == 0) {
+            std::string step_text = log.text.substr(7);
+            std::string layer_name = "UNKNOWN";
+            std::string detail = step_text;
+            Color col = Color::White;
+            
+            if (step_text.find("Layer 1 (REQUEST)") != std::string::npos) {
+                layer_name = "REQUEST";
+                col = Color::Cyan;
+            } else if (step_text.find("Layer 2 (ENGINE)") != std::string::npos) {
+                layer_name = "ENGINE";
+                col = Color::Yellow;
+            } else if (step_text.find("Layer 4 (RESPONSE)") != std::string::npos) {
+                layer_name = "RESPONSE";
+                col = Color::Magenta;
+            } else if (step_text.find("Layer 5 (TRANSPORT)") != std::string::npos) {
+                layer_name = "TRANSPORT";
+                col = Color::Green;
+            }
+            
+            size_t colon_pos = step_text.find("): ");
+            if (colon_pos != std::string::npos) {
+                detail = step_text.substr(colon_pos + 3);
+                if (detail.rfind("REQUEST_STATE: ", 0) == 0) detail = detail.substr(15);
+                else if (detail.rfind("ENGINE_STATUS: ", 0) == 0) detail = detail.substr(14);
+                else if (detail.rfind("RESPONSE_STATE: ", 0) == 0) detail = detail.substr(16);
+                else if (detail.rfind("TRANSPORT_STATUS: ", 0) == 0) detail = detail.substr(18);
+            }
+            
+            FlowStep s;
+            s.tick = log.tick;
+            s.frame_index = log.source_frame_index;
+            s.layer = layer_name;
+            s.detail = detail;
+            s.color = col;
+            raw_steps.push_back(s);
+        }
+    }
+
+    std::vector<FlowStep> collapsed = raw_steps;
+
+    int start_idx = -1;
+    // 1. Search backwards for the latest transition to PENDING (true request start)
+    for (int i = (int)collapsed.size() - 1; i >= 0; --i) {
+        if (collapsed[i].layer == "REQUEST" && 
+            collapsed[i].detail.find("-> PENDING") != std::string::npos) {
+            start_idx = i;
+            break;
+        }
+    }
+    // 2. Fallback: search backwards for transition to CONSUMED
+    if (start_idx == -1) {
+        for (int i = (int)collapsed.size() - 1; i >= 0; --i) {
+            if (collapsed[i].layer == "REQUEST" && 
+                collapsed[i].detail.find("-> CONSUMED") != std::string::npos) {
+                start_idx = i;
+                break;
+            }
+        }
+    }
+
+    if (start_idx == -1) {
+        // Fallback: if no active request is found, just show the last 60 steps,
+        // aligned to the nearest REQUEST step.
+        start_idx = 0;
+        if (collapsed.size() > 60) {
+            start_idx = (int)collapsed.size() - 60;
+        }
+        while (start_idx < (int)collapsed.size() && collapsed[start_idx].layer != "REQUEST") {
+            start_idx++;
+        }
+        if (start_idx >= (int)collapsed.size()) {
+            start_idx = 0;
+        }
+    } else {
+        // If the transaction has too many steps (e.g. > 60), cap it
+        // to keep the last 60 steps, and align to the nearest REQUEST step within those
+        if ((int)collapsed.size() - start_idx > 60) {
+            int new_start = (int)collapsed.size() - 60;
+            while (new_start < (int)collapsed.size() && collapsed[new_start].layer != "REQUEST") {
+                new_start++;
+            }
+            if (new_start < (int)collapsed.size()) {
+                start_idx = new_start;
+            }
+        }
+    }
+
+    if (start_idx > 0) {
+        collapsed.erase(collapsed.begin(), collapsed.begin() + start_idx);
+    }
+    return collapsed;
+
+}
+
+int FtxuiDashboard::get_engine_flow_pane_height(const std::vector<UiLogEntry>& logs) const {
+    std::vector<FlowStep> steps = get_flow_steps(logs);
+    if (steps.empty()) {
+        return 15; // default fallback height
+    }
+
+    auto term = Terminal::Size();
+    // Inner width of the flowchart area:
+    // Terminal width - window borders (2) - padding/margins.
+    int inner_width = term.dimx - 6;
+    if (inner_width < 40) inner_width = 40; // minimum clamp
+
+    int current_width = 0;
+    int rows = 1;
+    for (size_t i = 0; i < steps.size(); ++i) {
+        int w = 24; // box width
+        if (i > 0) {
+            // we have an arrow of width 5 before the box (" ──➤ ")
+            if (current_width + 5 > inner_width) {
+                rows++;
+                current_width = 5;
+            } else {
+                current_width += 5;
+            }
+        }
+        if (current_width + w > inner_width) {
+            rows++;
+            current_width = w;
+        } else {
+            current_width += w;
+        }
+    }
+
+    // Required height: 2 (window border) + 1 (header) + 1 (separator) + rows * 4 (flowchart rows) + 1 (separator) + 7 (details)
+    return 12 + rows * 4;
+}
+
+void FtxuiDashboard::update_time_travel_mode(int new_offset) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (new_offset < -1) new_offset = -1;
+    if (new_offset >= (int)snapshots_.size()) new_offset = (int)snapshots_.size() - 1;
+    
+    if (new_offset >= 0 && time_travel_offset_ == -1) {
+        // Entering time travel
+        was_paused_before_time_travel_ = frame_.slave_paused;
+        if (on_pause_set_) on_pause_set_(true);
+    } else if (new_offset == -1 && time_travel_offset_ >= 0) {
+        // Leaving time travel
+        if (on_pause_set_) on_pause_set_(was_paused_before_time_travel_);
+    }
+    
+    time_travel_offset_ = new_offset;
+}
 
 // --- Menu Management ---
 std::vector<std::string> FtxuiDashboard::main_menu_entries_ = {
@@ -937,12 +1123,17 @@ Element FtxuiDashboard::render_header_pane(const UiTickFrame& frame, Element inp
         dip_info += (frame.dip_switches & (1 << i)) ? "█" : "░";
     }
 
+    std::string sda_str = frame.sda_pin ? "H" : "L";
+    std::string scl_str = frame.scl_pin ? "H" : "L";
+
     std::snprintf(buf, sizeof(buf),
-        "SIM: %7.1f Hz | UI: %5.1f FPS | SLAVE: %8.2f kHz | RATIO: %5.3f ms/ms | %s",
+        "SIM: %7.1f Hz | UI: %5.1f FPS | SLAVE: %8.2f kHz | RATIO: %5.3f ms/ms | SDA: %s | SCL: %s | %s",
         frame.sim_tick_hz,
         frame.ui_fps,
         frame.slave_actual_hz / 1000.0,
         frame.ms_ratio,
+        sda_str.c_str(),
+        scl_str.c_str(),
         dip_info.c_str()
     );
     std::string timing_info = buf;
@@ -1012,7 +1203,11 @@ Element FtxuiDashboard::render_header_pane(const UiTickFrame& frame, Element inp
             text("  "),
             make_view_toggle("Flow", show_engine_flow_, 3),
             text("  "),
-            make_view_toggle("Observer", show_observer_, 4)
+            make_view_toggle("Observer", show_observer_, 4),
+            text("  "),
+            make_view_toggle("Debugger", show_debugger_, 5),
+            text("  "),
+            make_view_toggle("Injector", show_injector_, 6)
         }) | center;
     }
     else if (focused_panel_ == FocusedPanel::SimFunctions || active_menu_ == ActiveMenu::SimulatorFunctions) {
@@ -1093,12 +1288,32 @@ Element FtxuiDashboard::render_debugger_pane(const UiTickFrame& frame) {
     bool is_time_travel = false;
     int tt_idx = 0;
     int tt_total = 0;
+    std::string diff_str = "";
     {
         std::lock_guard<std::mutex> lock(mutex_);
         tt_total = (int)snapshots_.size();
         if (time_travel_offset_ >= 0 && time_travel_offset_ < (int)snapshots_.size()) {
             is_time_travel = true;
             tt_idx = tt_total - time_travel_offset_;
+            
+            int idx_in_vec = tt_total - 1 - time_travel_offset_;
+            if (idx_in_vec > 0 && idx_in_vec < tt_total) {
+                uint64_t diff_ticks = snapshots_[idx_in_vec].tick - snapshots_[idx_in_vec - 1].tick;
+                double tick_hz = frame.sim_tick_hz > 0 ? frame.sim_tick_hz : 1000.0;
+                double diff_ms = (double)diff_ticks * (1000.0 / tick_hz);
+                if (diff_ms < 1.0) {
+                    double diff_us = diff_ms * 1000.0;
+                    char diff_buf[64];
+                    std::snprintf(diff_buf, sizeof(diff_buf), " (+%.1f us)", diff_us);
+                    diff_str = diff_buf;
+                } else {
+                    char diff_buf[64];
+                    std::snprintf(diff_buf, sizeof(diff_buf), " (+%.1f ms)", diff_ms);
+                    diff_str = diff_buf;
+                }
+            } else {
+                diff_str = " (First)";
+            }
         }
     }
 
@@ -1108,7 +1323,8 @@ Element FtxuiDashboard::render_debugger_pane(const UiTickFrame& frame) {
             text(" STATUS: ") | bold,
             text("TIME TRAVEL") | bold | color(Color::Yellow),
             text("  |  SNAPSHOT: ") | bold,
-            text(std::to_string(tt_idx) + " / " + std::to_string(tt_total)) | color(Color::Cyan) | bold
+            text(std::to_string(tt_idx) + " / " + std::to_string(tt_total)) | color(Color::Cyan) | bold,
+            text(diff_str) | color(Color::Yellow) | bold
         }) | center;
     } else {
         status_line = hbox({
@@ -1125,6 +1341,7 @@ Element FtxuiDashboard::render_debugger_pane(const UiTickFrame& frame) {
 }
 
 Element FtxuiDashboard::render_injector_pane(const UiTickFrame& frame, Element input_field_element) {
+    (void)frame;
     Elements col1;
     Elements col2;
 
@@ -1198,6 +1415,22 @@ Element FtxuiDashboard::render_injector_pane(const UiTickFrame& frame, Element i
             resp_str += " | FAILED (I2C ERR)";
             resp_color = Color::Red;
         }
+    }
+
+    bool is_locked = (time_travel_offset_ >= 0);
+    if (is_locked) {
+        return vbox({
+            text(" 🔒 INJECTOR LOCKED (TIME TRAVEL ACTIVE) ") | hcenter | bold | bgcolor(Color::Red) | color(Color::Yellow),
+            separator(),
+            text("You cannot execute opcodes on historical states.") | hcenter | dim,
+            text("Press ']' or select 'Go Live' to exit time travel.") | hcenter | dim,
+            filler(),
+            separator(),
+            hbox({
+                text(" LAST I2C RESPONSE> ") | color(Color::Cyan) | dim,
+                text(resp_str) | color(Color::Cyan) | bold | dim,
+            }),
+        });
     }
 
     return vbox({
@@ -1285,7 +1518,7 @@ Element FtxuiDashboard::render_observer_config_pane(const UiTickFrame& frame) {
     return vbox(std::move(checkboxes)) | vscroll_indicator | yframe;
 }
 
-Element FtxuiDashboard::render_ram_observer_pane(const std::vector<UiRamChangeEntry>& changes, float scroll_y) {
+Element FtxuiDashboard::render_ram_observer_pane(const std::vector<UiRamChangeEntry>& changes) {
     Elements static_lines;
 
     // Header Zeile für die tabellarische Darstellung
@@ -1306,6 +1539,7 @@ Element FtxuiDashboard::render_ram_observer_pane(const std::vector<UiRamChangeEn
         return vbox({vbox(std::move(static_lines)), vbox(std::move(change_lines)) | flex}) | flex;
     }
 
+    int idx = 0;
     for (const auto& change : changes) {
         auto tick_col       = text(" " + pad_right(std::to_string(change.tick), 8));
         auto addr_col       = text(" " + pad_right(change.address_hex, 6));
@@ -1328,12 +1562,28 @@ Element FtxuiDashboard::render_ram_observer_pane(const std::vector<UiRamChangeEn
             new_val_col | size(WIDTH, EQUAL, 18) | color(Color::Yellow) | bold,
             meaning_col | flex | color(Color::Cyan),
         });
+        if (idx == observer_scroll_line_) {
+            line = line | focus;
+        }
         change_lines.push_back(line);
+        idx++;
+    }
+
+    int display_count = (int)changes.size();
+    if (!observer_auto_scroll_ && observer_scroll_line_ >= display_count - 1) {
+        observer_auto_scroll_ = true;
+    }
+    if (observer_auto_scroll_) {
+        observer_scroll_line_ = display_count > 0 ? display_count - 1 : 0;
+    } else {
+        if (observer_scroll_line_ < 0) {
+            observer_scroll_line_ = 0;
+        }
     }
 
     return vbox({
         vbox(std::move(static_lines)),
-        vbox(std::move(change_lines)) | focusPositionRelative(0, scroll_y) | vscroll_indicator | yframe | flex
+        vbox(std::move(change_lines)) | vscroll_indicator | yframe | flex
     }) | flex;
 }
 
@@ -1363,7 +1613,11 @@ void FtxuiDashboard::update_frame(const UiTickFrame& frame) {
         std::lock_guard<std::mutex> lock(mutex_);
         frame_ = frame;
         if (!frame.logs.empty()) {
-            log_history_.insert(log_history_.end(), frame.logs.begin(), frame.logs.end());
+            // Stamp logs with the frame_index of their originating frame before storing
+            for (auto log_copy : frame.logs) {
+                log_copy.source_frame_index = frame.frame_index;
+                log_history_.push_back(std::move(log_copy));
+            }
             // Befülle Log-Wörterbücher
             for (const auto& log : frame.logs) {
                 if (!log.tag.empty()) {
@@ -1432,6 +1686,9 @@ void FtxuiDashboard::update_frame(const UiTickFrame& frame) {
                         break;
                     }
                     for (size_t j = 0; j < s1.cells.size(); ++j) {
+                        if (s1.cells[j].reg == "CURSOR_BLINK_FLAG") {
+                            continue;
+                        }
                         if (s1.cells[j].value != s2.cells[j].value) {
                             ram_changed = true;
                             break;
@@ -1442,12 +1699,13 @@ void FtxuiDashboard::update_frame(const UiTickFrame& frame) {
             }
         }
 
-        if (snapshots_.empty() || snapshots_.back().tick != frame.tick || ram_changed || snapshots_.back().ram_changes.size() != ram_changes_history_.size()) {
+        if (snapshots_.empty() || ram_changed || !frame.logs.empty()) {
             UiTickFrame snapshot_copy = frame;
-            snapshot_copy.ram_changes = ram_changes_history_;
-            snapshot_copy.logs = log_history_;
+            snapshot_copy.ram_changes.clear(); // Clear to prevent heap-thrashing / std::bad_alloc
+            snapshot_copy.logs.clear();        // Clear to prevent heap-thrashing / std::bad_alloc
             snapshots_.push_back(snapshot_copy);
-            if (snapshots_.size() > 100) {
+
+            if (snapshots_.size() > 500) {
                 snapshots_.erase(snapshots_.begin());
             }
         }
@@ -1560,9 +1818,9 @@ void FtxuiDashboard::run() {
             uint32_t cell_addr = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (mem_map_col_ < (int)frame_.segments.size()) {
+                if (mem_map_col_ >= 0 && mem_map_col_ < (int)frame_.segments.size()) {
                     const auto& seg = frame_.segments[mem_map_col_];
-                    if (mem_map_row_ < (int)seg.cells.size()) {
+                    if (mem_map_row_ >= 0 && mem_map_row_ < (int)seg.cells.size()) {
                         const auto& cell = seg.cells[mem_map_row_];
                         cell_addr = cell.addr;
                     }
@@ -1674,6 +1932,7 @@ void FtxuiDashboard::run() {
 
         UiTickFrame display_frame = frame;
         std::vector<UiLogEntry> display_logs = logs;
+        std::vector<UiRamChangeEntry> display_ram_changes = frame.ram_changes;
         bool is_time_travel = false;
         int tt_idx = 0;
         int tt_total = 0;
@@ -1682,9 +1941,22 @@ void FtxuiDashboard::run() {
             tt_total = (int)snapshots_.size();
             if (time_travel_offset_ >= 0 && time_travel_offset_ < (int)snapshots_.size()) {
                 display_frame = snapshots_[snapshots_.size() - 1 - time_travel_offset_];
-                display_logs = display_frame.logs;
                 is_time_travel = true;
                 tt_idx = tt_total - time_travel_offset_;
+
+                // Filter logs and ram changes on the fly based on display_frame.tick
+                display_logs.clear();
+                for (const auto& l : log_history_) {
+                    if (l.tick <= display_frame.tick) {
+                        display_logs.push_back(l);
+                    }
+                }
+                display_ram_changes.clear();
+                for (const auto& c : ram_changes_history_) {
+                    if (c.tick <= display_frame.tick) {
+                        display_ram_changes.push_back(c);
+                    }
+                }
             }
         }
 
@@ -1702,9 +1974,9 @@ void FtxuiDashboard::run() {
             std::string cell_name = "UNKNOWN";
             std::string cell_val = "";
             uint32_t cell_addr = 0;
-            if (mem_map_col_ < (int)display_frame.segments.size()) {
+            if (mem_map_col_ >= 0 && mem_map_col_ < (int)display_frame.segments.size()) {
                 const auto& seg = display_frame.segments[mem_map_col_];
-                if (mem_map_row_ < (int)seg.cells.size()) {
+                if (mem_map_row_ >= 0 && mem_map_row_ < (int)seg.cells.size()) {
                     const auto& cell = seg.cells[mem_map_row_];
                     cell_name = seg.name + "." + cell.reg;
                     cell_val = cell.value;
@@ -1776,12 +2048,12 @@ void FtxuiDashboard::run() {
         // Logs & Observer Bereich nebeneinander
         Element logs_window = ftxui::emptyElement();
         if (show_logs_) {
-            logs_window = render_logs_pane(display_logs, log_scroll_y_, component_filter_);
+            logs_window = render_logs_pane(display_logs, component_filter_);
         }
 
         Element observer_window = ftxui::emptyElement();
         if (show_observer_) {
-            observer_window = render_ram_observer_pane(display_frame.ram_changes, log_scroll_y_);
+            observer_window = render_ram_observer_pane(display_ram_changes);
         }
 
         Element middle_content = ftxui::emptyElement();
@@ -1820,7 +2092,14 @@ void FtxuiDashboard::run() {
                 ? "OBSERVER & LOG CONFIG (F8 Grid) [F8]"
                 : "MEMORY MAP (BLOCK DIAGRAM) [F5]";
                 
-            mem_map_window = wrap_panel(render_memory_map_block_diagram(display_frame, log_scroll_y_), title, active_panel) | flex;
+            mem_map_window = wrap_panel(render_memory_map_block_diagram(display_frame), title, active_panel) | flex;
+        }
+
+        if (focused_panel_ == FocusedPanel::MemoryMapConfig) {
+            return vbox({
+                header_el,
+                mem_map_window | flex
+            }) | flex;
         }
 
         return vbox({
@@ -1832,7 +2111,7 @@ void FtxuiDashboard::run() {
 
                 // 2. REQUEST PROCESS VIEW
                 show_engine_flow_
-                    ? wrap_panel(render_engine_flow_pane(display_frame, display_logs), "REQUEST PROCESS VIEW [F2] (Arrows Left/Right to select)", FocusedPanel::RequestFlow) | flex | size(HEIGHT, EQUAL, 18)
+                    ? wrap_panel(render_engine_flow_pane(display_frame, display_logs), "REQUEST PROCESS VIEW [F2] (Arrows Left/Right to select)", FocusedPanel::RequestFlow) | flex | size(HEIGHT, EQUAL, get_engine_flow_pane_height(display_logs))
                     : ftxui::emptyElement(),
 
                 // 3. Middle Row: Logs & Observer
@@ -1841,11 +2120,18 @@ void FtxuiDashboard::run() {
                 // 4. Memory Map
                 mem_map_window,
 
-                // 5. Lower Row: Interactive Debugger & Opcode Injector (Permanent)
-                hbox({
-                    wrap_panel(render_debugger_pane(display_frame), "FIRMWARE DEBUGGER [F1] (Arrows to navigate, Enter/Space to run)", FocusedPanel::Debugger) | flex,
-                    wrap_panel(render_injector_pane(display_frame, input_element), "OPCODE INJECTOR [F4] (Arrows to navigate, Enter to run/edit)", FocusedPanel::OpcodeInjector) | flex
-                }) | size(HEIGHT, EQUAL, 15),
+                // 5. Lower Row: Interactive Debugger & Opcode Injector
+                (show_debugger_ || show_injector_)
+                    ? hbox({
+                        show_debugger_
+                            ? wrap_panel(render_debugger_pane(display_frame), "FIRMWARE DEBUGGER [F1] (Arrows to navigate, Enter/Space to run)", FocusedPanel::Debugger) | flex
+                            : ftxui::emptyElement(),
+                        (show_debugger_ && show_injector_) ? separator() : ftxui::emptyElement(),
+                        show_injector_
+                            ? wrap_panel(render_injector_pane(display_frame, input_element), "OPCODE INJECTOR [F4] (Arrows to navigate, Enter to run/edit)", FocusedPanel::OpcodeInjector) | flex
+                            : ftxui::emptyElement()
+                      }) | size(HEIGHT, EQUAL, 15)
+                    : ftxui::emptyElement(),
             }) | flex,
         }) | flex;
     });
@@ -1901,30 +2187,40 @@ void FtxuiDashboard::run() {
             if (event == Event::Character('c')) {
                 clear_logs();
                 clear_ram_observer();
+                update_time_travel_mode(-1);
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     snapshots_.clear();
-                    time_travel_offset_ = -1;
                 }
                 return true;
             }
 
             if (event == Event::Character('[')) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (!snapshots_.empty()) {
-                    if (time_travel_offset_ == -1) {
-                        time_travel_offset_ = 0;
-                    } else if (time_travel_offset_ < (int)snapshots_.size() - 1) {
-                        time_travel_offset_++;
+                int tt_len = 0;
+                int tt_off = 0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    tt_len = (int)snapshots_.size();
+                    tt_off = time_travel_offset_;
+                }
+                if (tt_len > 0) {
+                    if (tt_off == -1) {
+                        update_time_travel_mode(0);
+                    } else if (tt_off < tt_len - 1) {
+                        update_time_travel_mode(tt_off + 1);
                     }
                 }
                 return true;
             }
 
             if (event == Event::Character(']')) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (time_travel_offset_ >= 0) {
-                    time_travel_offset_--;
+                int tt_off = 0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    tt_off = time_travel_offset_;
+                }
+                if (tt_off >= 0) {
+                    update_time_travel_mode(tt_off - 1);
                 }
                 return true;
             }
@@ -1956,16 +2252,118 @@ void FtxuiDashboard::run() {
             UiTickFrame frame_snapshot;
             std::vector<UiLogEntry> l_snapshot;
             snapshot(frame_snapshot, l_snapshot);
-            int num_steps = 0;
-            for (const auto& log : l_snapshot) {
-                if (log.text.rfind("[STEP] ", 0) == 0) {
-                    num_steps++;
+            auto steps = get_flow_steps(l_snapshot);
+            int num_steps = (int)steps.size();
+
+            auto sync_mem_map = [&](int step_idx) {
+                if (step_idx >= 0 && step_idx < (int)steps.size()) {
+                    const auto& s = steps[step_idx];
+                    std::string seg_target = s.layer;
+                    std::string reg_target = "STATUS";
+                    if (s.layer == "REQUEST") {
+                        if (s.detail.find("Op:") != std::string::npos || s.detail.find("OPCODE") != std::string::npos) {
+                            reg_target = "OPCODE";
+                        } else if (s.detail.find("ReqID") != std::string::npos || s.detail.find("REQUEST_ID") != std::string::npos) {
+                            reg_target = "REQUEST_ID";
+                        } else if (s.detail.find("Len:") != std::string::npos) {
+                            reg_target = "LEN";
+                        } else {
+                            reg_target = "STATE";
+                        }
+                    } else if (s.layer == "ENGINE") {
+                        if (s.detail.find("WRITE_BUF") != std::string::npos) {
+                            reg_target = "MUTATION_POS";
+                        } else if (s.detail.find("FLUSH") != std::string::npos) {
+                            reg_target = "COMPLETION_PERCENT";
+                        } else if (s.detail.find("CLEAR") != std::string::npos) {
+                            reg_target = "COMPLETION_PERCENT";
+                        } else if (s.detail.find("SCROLL") != std::string::npos) {
+                            reg_target = "MUTATION_POS";
+                        } else {
+                            reg_target = "STATUS";
+                        }
+                    } else if (s.layer == "RESPONSE") {
+                        if (s.detail.find("Op:") != std::string::npos || s.detail.find("OPCODE") != std::string::npos) {
+                            reg_target = "OPCODE";
+                        } else if (s.detail.find("ReqID") != std::string::npos || s.detail.find("REQUEST_ID") != std::string::npos) {
+                            reg_target = "REQUEST_ID";
+                        } else if (s.detail.find("Len:") != std::string::npos) {
+                            reg_target = "LEN";
+                        } else {
+                            reg_target = "STATE";
+                        }
+                    } else if (s.layer == "TRANSPORT") {
+                        if (s.detail.find("Err:") != std::string::npos || s.detail.find("ERROR_CODE") != std::string::npos) {
+                            reg_target = "ERROR_CODE";
+                        } else {
+                            reg_target = "STATUS";
+                        }
+                    }
+                    
+                    for (size_t col = 0; col < frame_snapshot.segments.size(); ++col) {
+                        if (frame_snapshot.segments[col].name == seg_target) {
+                            mem_map_col_ = (int)col;
+                            bool found_reg = false;
+                            for (size_t row = 0; row < frame_snapshot.segments[col].cells.size(); ++row) {
+                                if (frame_snapshot.segments[col].cells[row].reg == reg_target) {
+                                    mem_map_row_ = (int)row;
+                                    found_reg = true;
+                                    break;
+                                }
+                            }
+                            if (!found_reg) {
+                                mem_map_row_ = 0;
+                            }
+                            break;
+                        }
+                    }
                 }
-            }
-            if (num_steps > 5) num_steps = 5;
+            };
 
             if (event == Event::ArrowLeft) {
                 flow_selected_step_ = std::max(0, flow_selected_step_ - 1);
+                if (!steps.empty() && flow_selected_step_ >= 0 && flow_selected_step_ < num_steps) {
+                    uint64_t target_frame_idx = steps[flow_selected_step_].frame_index;
+                    int best_offset = -1;
+                    uint64_t min_diff = 0xFFFFFFFFFFFFFFFFULL;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        for (size_t idx = 0; idx < snapshots_.size(); ++idx) {
+                            // Exact match by frame_index (primary key)
+                            if (snapshots_[idx].frame_index == target_frame_idx) {
+                                best_offset = (int)(snapshots_.size() - 1 - idx);
+                                break;
+                            }
+                            // Fallback: closest frame_index
+                            uint64_t fi = snapshots_[idx].frame_index;
+                            uint64_t diff = (fi > target_frame_idx) ? (fi - target_frame_idx) : (target_frame_idx - fi);
+                            if (diff < min_diff) {
+                                min_diff = diff;
+                                best_offset = (int)(snapshots_.size() - 1 - idx);
+                            }
+                        }
+                    }
+                    if (best_offset >= 0) {
+                        update_time_travel_mode(best_offset);
+                    }
+
+                    if (auto* f = std::fopen("scratch/time_travel_debug.txt", "a")) {
+                        std::fprintf(f, "ArrowLeft: step=%d, target_frame_idx=%llu, snapshots_count=%zu, best_offset=%d",
+                                     flow_selected_step_, (unsigned long long)target_frame_idx, snapshots_.size(), best_offset);
+                        std::fprintf(f, ", snap_fi=[");
+                        for (size_t i = 0; i < snapshots_.size(); ++i) {
+                            std::fprintf(f, "%llu%s", (unsigned long long)snapshots_[i].frame_index, (i + 1 < snapshots_.size()) ? "," : "");
+                        }
+                        std::fprintf(f, "], steps_fi=[");
+                        for (size_t i = 0; i < steps.size(); ++i) {
+                            std::fprintf(f, "%llu%s", (unsigned long long)steps[i].frame_index, (i + 1 < steps.size()) ? "," : "");
+                        }
+                        std::fprintf(f, "]\n");
+                        std::fclose(f);
+                    }
+
+                    sync_mem_map(flow_selected_step_);
+                }
                 return true;
             }
             if (event == Event::ArrowRight) {
@@ -1974,17 +2372,71 @@ void FtxuiDashboard::run() {
                 } else {
                     flow_selected_step_ = 0;
                 }
+                if (!steps.empty() && flow_selected_step_ >= 0 && flow_selected_step_ < num_steps) {
+                    uint64_t target_frame_idx = steps[flow_selected_step_].frame_index;
+                    int best_offset = -1;
+                    uint64_t min_diff = 0xFFFFFFFFFFFFFFFFULL;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        for (size_t idx = 0; idx < snapshots_.size(); ++idx) {
+                            // Exact match by frame_index (primary key)
+                            if (snapshots_[idx].frame_index == target_frame_idx) {
+                                best_offset = (int)(snapshots_.size() - 1 - idx);
+                                break;
+                            }
+                            // Fallback: closest frame_index
+                            uint64_t fi = snapshots_[idx].frame_index;
+                            uint64_t diff = (fi > target_frame_idx) ? (fi - target_frame_idx) : (target_frame_idx - fi);
+                            if (diff < min_diff) {
+                                min_diff = diff;
+                                best_offset = (int)(snapshots_.size() - 1 - idx);
+                            }
+                        }
+                    }
+                    if (best_offset >= 0) {
+                        update_time_travel_mode(best_offset);
+                    }
+
+                    if (auto* f = std::fopen("scratch/time_travel_debug.txt", "a")) {
+                        std::fprintf(f, "ArrowRight: step=%d, target_frame_idx=%llu, snapshots_count=%zu, best_offset=%d",
+                                     flow_selected_step_, (unsigned long long)target_frame_idx, snapshots_.size(), best_offset);
+                        std::fprintf(f, ", snap_fi=[");
+                        for (size_t i = 0; i < snapshots_.size(); ++i) {
+                            std::fprintf(f, "%llu%s", (unsigned long long)snapshots_[i].frame_index, (i + 1 < snapshots_.size()) ? "," : "");
+                        }
+                        std::fprintf(f, "], steps_fi=[");
+                        for (size_t i = 0; i < steps.size(); ++i) {
+                            std::fprintf(f, "%llu%s", (unsigned long long)steps[i].frame_index, (i + 1 < steps.size()) ? "," : "");
+                        }
+                        std::fprintf(f, "]\n");
+                        std::fclose(f);
+                    }
+
+                    sync_mem_map(flow_selected_step_);
+                }
                 return true;
             }
         }
 
         if (focused_panel_ == FocusedPanel::LogsOrObserver) {
             if (event == Event::ArrowUp) {
-                log_scroll_y_ = std::max(0.0f, log_scroll_y_ - 0.05f);
+                if (show_logs_) {
+                    log_auto_scroll_ = false;
+                    log_scroll_line_ = std::max(0, log_scroll_line_ - 1);
+                }
+                if (show_observer_) {
+                    observer_auto_scroll_ = false;
+                    observer_scroll_line_ = std::max(0, observer_scroll_line_ - 1);
+                }
                 return true;
             }
             if (event == Event::ArrowDown) {
-                log_scroll_y_ = std::min(1.0f, log_scroll_y_ + 0.05f);
+                if (show_logs_) {
+                    log_scroll_line_ = log_scroll_line_ + 1;
+                }
+                if (show_observer_) {
+                    observer_scroll_line_ = observer_scroll_line_ + 1;
+                }
                 return true;
             }
         }
@@ -2109,6 +2561,14 @@ void FtxuiDashboard::run() {
                 return true;
             }
             if (event == Event::Return || event == Event::Character(' ')) {
+                int tt_off = 0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    tt_off = time_travel_offset_;
+                }
+                if (tt_off >= 0) {
+                    return true; // Lock editing in time travel mode
+                }
                 mem_map_editing_ = true;
                 input_param1_.clear();
                 input_error_msg_.clear();
@@ -2158,30 +2618,39 @@ void FtxuiDashboard::run() {
                         break;
                     }
                     case 4: { // Rewind
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (!snapshots_.empty()) {
-                            if (time_travel_offset_ == -1) time_travel_offset_ = 0;
-                            else if (time_travel_offset_ < (int)snapshots_.size() - 1) time_travel_offset_++;
+                        int tt_len = 0;
+                        int tt_off = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            tt_len = (int)snapshots_.size();
+                            tt_off = time_travel_offset_;
+                        }
+                        if (tt_len > 0) {
+                            if (tt_off == -1) update_time_travel_mode(0);
+                            else if (tt_off < tt_len - 1) update_time_travel_mode(tt_off + 1);
                         }
                         break;
                     }
                     case 5: { // Forward
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        if (time_travel_offset_ >= 0) time_travel_offset_--;
+                        int tt_off = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(mutex_);
+                            tt_off = time_travel_offset_;
+                        }
+                        if (tt_off >= 0) update_time_travel_mode(tt_off - 1);
                         break;
                     }
                     case 6: { // Go Live
-                        std::lock_guard<std::mutex> lock(mutex_);
-                        time_travel_offset_ = -1;
+                        update_time_travel_mode(-1);
                         break;
                     }
                     case 7: { // Clear Hist
                         clear_logs();
                         clear_ram_observer();
+                        update_time_travel_mode(-1);
                         {
                             std::lock_guard<std::mutex> lock(mutex_);
                             snapshots_.clear();
-                            time_travel_offset_ = -1;
                         }
                         break;
                     }
@@ -2218,11 +2687,11 @@ void FtxuiDashboard::run() {
         // --- 5. ViewsMenu Navigation/Execution ---
         if (focused_panel_ == FocusedPanel::ViewsMenu && !opcode_editing_) {
             if (event == Event::ArrowLeft) {
-                views_menu_selected_ = (views_menu_selected_ - 1 + 5) % 5;
+                views_menu_selected_ = (views_menu_selected_ - 1 + 7) % 7;
                 return true;
             }
             if (event == Event::ArrowRight) {
-                views_menu_selected_ = (views_menu_selected_ + 1) % 5;
+                views_menu_selected_ = (views_menu_selected_ + 1) % 7;
                 return true;
             }
             if (event == Event::Return || event == Event::Character(' ')) {
@@ -2232,6 +2701,20 @@ void FtxuiDashboard::run() {
                     case 2: show_vram_ = !show_vram_; break;
                     case 3: show_engine_flow_ = !show_engine_flow_; break;
                     case 4: show_observer_ = !show_observer_; break;
+                    case 5: {
+                        show_debugger_ = !show_debugger_;
+                        if (!show_debugger_ && focused_panel_ == FocusedPanel::Debugger) {
+                            focused_panel_ = FocusedPanel::ViewsMenu;
+                        }
+                        break;
+                    }
+                    case 6: {
+                        show_injector_ = !show_injector_;
+                        if (!show_injector_ && focused_panel_ == FocusedPanel::OpcodeInjector) {
+                            focused_panel_ = FocusedPanel::ViewsMenu;
+                        }
+                        break;
+                    }
                 }
                 return true;
             }
@@ -2260,6 +2743,14 @@ void FtxuiDashboard::run() {
                 return true;
             }
             if (event == Event::Return || event == Event::Character(' ')) {
+                int tt_off = 0;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    tt_off = time_travel_offset_;
+                }
+                if (tt_off >= 0) {
+                    return true; // Ignore action in time travel mode
+                }
                 int backend_idx = opcode_menu_selected_ + 1;
                 if (backend_idx == 1) { // Reset Slave
                     if (on_string_submit_) on_string_submit_("", 1);
@@ -2294,6 +2785,10 @@ void FtxuiDashboard::run() {
                     input_error_msg_.clear();
                     active_menu_ = ActiveMenu::OpcodeExecution;
 
+                    if (backend_idx == 4) {
+                        input_param1_ = " ";
+                    }
+
                     if (backend_idx == 5 || backend_idx == 6) {
                         input_param1_ = "255";
                         if (backend_idx == 5) {
@@ -2323,25 +2818,68 @@ void FtxuiDashboard::run() {
             }
         }
 
-        // Handle scrolling for logs pane
+        // Handle scrolling based on focused panel
         if (event.is_mouse()) {
             if (event.mouse().button == Mouse::WheelUp) {
-                log_scroll_y_ = std::max(0.0f, log_scroll_y_ - 0.05f);
+                if (focused_panel_ == FocusedPanel::LogsOrObserver) {
+                    if (show_logs_) {
+                        log_auto_scroll_ = false;
+                        log_scroll_line_ = std::max(0, log_scroll_line_ - 3);
+                    }
+                    if (show_observer_) {
+                        observer_auto_scroll_ = false;
+                        observer_scroll_line_ = std::max(0, observer_scroll_line_ - 3);
+                    }
+                } else if (focused_panel_ == FocusedPanel::MemoryMap || focused_panel_ == FocusedPanel::MemoryMapConfig) {
+                    mem_map_scroll_y_ = std::max(0.0f, mem_map_scroll_y_ - 0.05f);
+                }
                 return true;
             }
             if (event.mouse().button == Mouse::WheelDown) {
-                log_scroll_y_ = std::min(1.0f, log_scroll_y_ + 0.05f);
+                if (focused_panel_ == FocusedPanel::LogsOrObserver) {
+                    if (show_logs_) {
+                        log_scroll_line_ = log_scroll_line_ + 3;
+                    }
+                    if (show_observer_) {
+                        observer_scroll_line_ = observer_scroll_line_ + 3;
+                    }
+                } else if (focused_panel_ == FocusedPanel::MemoryMap || focused_panel_ == FocusedPanel::MemoryMapConfig) {
+                    mem_map_scroll_y_ = std::min(1.0f, mem_map_scroll_y_ + 0.05f);
+                }
                 return true;
             }
         }
 
         if (event == Event::PageUp) {
-            log_scroll_y_ = std::max(0.0f, log_scroll_y_ - 0.1f);
-            return true;
+            if (focused_panel_ == FocusedPanel::LogsOrObserver) {
+                if (show_logs_) {
+                    log_auto_scroll_ = false;
+                    log_scroll_line_ = std::max(0, log_scroll_line_ - 10);
+                }
+                if (show_observer_) {
+                    observer_auto_scroll_ = false;
+                    observer_scroll_line_ = std::max(0, observer_scroll_line_ - 10);
+                }
+                return true;
+            } else if (focused_panel_ == FocusedPanel::MemoryMap || focused_panel_ == FocusedPanel::MemoryMapConfig) {
+                mem_map_scroll_y_ = std::max(0.0f, mem_map_scroll_y_ - 0.1f);
+                return true;
+            }
         }
         if (event == Event::PageDown) {
-            log_scroll_y_ = std::min(1.0f, log_scroll_y_ + 0.1f);
-            return true;
+            if (focused_panel_ == FocusedPanel::LogsOrObserver) {
+                if (show_logs_) {
+                    log_scroll_line_ = log_scroll_line_ + 10;
+                }
+                if (show_observer_) {
+                    observer_auto_scroll_ = false;
+                    observer_scroll_line_ = observer_scroll_line_ + 10;
+                }
+                return true;
+            } else if (focused_panel_ == FocusedPanel::MemoryMap || focused_panel_ == FocusedPanel::MemoryMapConfig) {
+                mem_map_scroll_y_ = std::min(1.0f, mem_map_scroll_y_ + 0.1f);
+                return true;
+            }
         }
 
         if (quit_requested_.load()) {

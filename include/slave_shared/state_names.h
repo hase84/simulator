@@ -15,7 +15,7 @@ static const char* const RESPONSE_STATE_NAMES[] = {
 };
 
 static const char* const ENGINE_STATE_NAMES[] = {
-    "UNSPECIFIED", "IDLE", "BUSY", "ERROR" // Index 0 für 0x00, dann 0x01, 0x02, ...
+    "UNSPECIFIED", "IDLE", "SCROLLING", "WRITING", "CLEARING", "FLUSHING", "ERROR"
 };
 
 static const char* const TRANSPORT_STATE_NAMES[] = {

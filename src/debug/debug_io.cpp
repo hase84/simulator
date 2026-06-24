@@ -93,6 +93,10 @@ void push_locked(LogLevel level, uint32_t thread_id, const char *component,
   if (!buffer_was_full) {
     ++g_log.count;
   }
+
+  if (g_debug_log_hook) {
+    g_debug_log_hook(e);
+  }
 }
 
 void vdebug_log_push_current_ext(LogLevel level, const char *component,
@@ -107,6 +111,8 @@ void vdebug_log_push_current_ext(LogLevel level, const char *component,
 }
 
 } // namespace
+
+DebugLogHookFn g_debug_log_hook = nullptr;
 
 void debug_log_init() {
   std::lock_guard<std::mutex> lock(g_log.mutex);

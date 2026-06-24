@@ -1,4 +1,5 @@
 #include <string.h>
+#include <cstdio>
 
 #include "request.h"
 #include "transport.h"
@@ -6,10 +7,25 @@
 #include "views.h"
 #include "buffer_io.h"
 #include "debug_macros.h"
+#include "debug_io.h"
 #include "engine_states.h"
 #include "W32DL1414_prtcl.h"
 
 w32dl1414_request_view_t* request_view;
+
+void set_request_state(uint8_t new_state) {
+    if (!request_view) return;
+    uint8_t old_state = request_view->state;
+    if (old_state == new_state) return;
+    request_view->state = new_state;
+
+    char param_buf[256];
+    std::snprintf(param_buf, sizeof(param_buf), " (Op: %s [0x%02X], ReqID: %u, Len: %u)",
+                  debug_opcode_name(request_view->opcode), request_view->opcode,
+                  request_view->request_id, request_view->len);
+    DBG_LOG("flow", "[STEP] Layer 1 (REQUEST): REQUEST_STATE: %s -> %s%s",
+            debug_request_state_name(old_state), debug_request_state_name(new_state), param_buf);
+}
 
 void request_layer_init()
 {
@@ -21,10 +37,10 @@ void request_reset()
 {
     if (request_view) {
         request_view->opcode = 0u;
-        request_view->state = REQUEST_IDLE;
         request_view->request_id = 0u;
-        request_view->len =0u;
+        request_view->len = 0u;
         memset(request_view->payload, 0, sizeof(request_view->payload));
+        set_request_state(REQUEST_IDLE);
     }
 }
 
@@ -41,10 +57,10 @@ bool request_consume(uint8_t input_len, const uint8_t* input_buf)
 
     buffer_reader_t reader;
 
-    request_view->state = REQUEST_PENDING; // Ein Request ist PENDING, sobald er konsumiert wird
+    set_request_state(REQUEST_PENDING); // Ein Request ist PENDING, sobald er konsumiert wird
 
     if (!input_buf || input_len == 0u) {
-        request_view->state = REQUEST_ERROR_CONSUME;
+        set_request_state(REQUEST_ERROR_CONSUME);
         return false;
     }
 
@@ -52,14 +68,14 @@ bool request_consume(uint8_t input_len, const uint8_t* input_buf)
 
     if (!buffer_reader_can_read(&reader, 1u)) {
         DBG_ERR("request", "Buffer too short for opcode");
-        request_view->state = REQUEST_ERROR_CONSUME;
+        set_request_state(REQUEST_ERROR_CONSUME);
         return false;
     }    
     request_view->opcode = buffer_reader_get_u8(&reader);
     
     if (!buffer_reader_can_read(&reader, 1u)) {
         DBG_ERR("request", "Buffer too short for I2C length byte");
-        request_view->state = REQUEST_ERROR_CONSUME;
+        set_request_state(REQUEST_ERROR_CONSUME);
         return false;
     }
     uint8_t i2c_total_len = buffer_reader_get_u8(&reader);
@@ -69,7 +85,7 @@ bool request_consume(uint8_t input_len, const uint8_t* input_buf)
     if (request_view->opcode == W32DL1414_OPCODE_WRITE_BUF || request_view->opcode == W32DL1414_OPCODE_READ_BUF) {
         if (i2c_total_len < 2 || !buffer_reader_can_read(&reader, 2u)) {
             DBG_ERR("request", "Invalid I2C payload for %s", debug_opcode_name(request_view->opcode));
-            request_view->state = REQUEST_ERROR_CONSUME;
+            set_request_state(REQUEST_ERROR_CONSUME);
             return false;
         }
         request_view->request_id = buffer_reader_get_u8(&reader); // POS (hijacked request_id field)
@@ -83,18 +99,18 @@ bool request_consume(uint8_t input_len, const uint8_t* input_buf)
 
     if (!buffer_reader_can_read(&reader, effective_data_len)) {
         DBG_ERR("request", "I2C truncated: expected %u data bytes", effective_data_len);
-        request_view->state = REQUEST_ERROR_CONSUME;
+        set_request_state(REQUEST_ERROR_CONSUME);
         return false;
     }
     if (effective_data_len > sizeof(request_view->payload)) {
         DBG_ERR("request", "Effective data payload (%u bytes) exceeds internal buffer limit (%u bytes)", effective_data_len, (unsigned)sizeof(request_view->payload));
-        request_view->state = REQUEST_ERROR_CONSUME;
+        set_request_state(REQUEST_ERROR_CONSUME);
         return false;
     }
 
     buffer_reader_get_bytes(&reader, request_view->payload, effective_data_len);
 
-    request_view->state = REQUEST_CONSUMED;
+    set_request_state(REQUEST_CONSUMED);
     
     DBG_LOG("request", "Consumed Op:0x%02X, ReqID (Pos):%u, Len (Count):%u, EffectiveDataLen:%u", request_view->opcode, request_view->request_id, request_view->len, effective_data_len);    
     return true;

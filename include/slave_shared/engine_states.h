@@ -23,11 +23,19 @@
 #define RESPONSE_ERROR_BUILD    0x06
 #define RESPONSE_ERROR_COMMIT   0x07
 
-// Engine States
-#define ENGINE_UNSPECIFIED      0x00
-#define ENGINE_IDLE             0x01
-#define ENGINE_BUSY             0x02
-#define ENGINE_ERROR            0x03
+// Engine States (Consolidated)
+#define ENGINE_STATE_UNSPECIFIED   0x00
+#define ENGINE_STATE_IDLE          0x01
+#define ENGINE_STATE_SCROLLING     0x02
+#define ENGINE_STATE_WRITING       0x03
+#define ENGINE_STATE_CLEARING      0x04
+#define ENGINE_STATE_FLUSHING      0x05
+#define ENGINE_STATE_ERROR         0x06
+
+// Legacy aliases for backward compatibility/simplicity
+#define ENGINE_IDLE                ENGINE_STATE_IDLE
+#define ENGINE_BUSY                0x02
+#define ENGINE_ERROR               ENGINE_STATE_ERROR
 
 // Transport Status
 #define TRANSPORT_STATUS_UNSPECIFIED 0x00

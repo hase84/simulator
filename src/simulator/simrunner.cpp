@@ -289,6 +289,10 @@ int SimRunner::run() {
         sim_.set_paused(!sim_.is_paused());
     });
 
+    dashboard.set_on_pause_set([this](bool paused) {
+        sim_.set_paused(paused);
+    });
+
     dashboard.set_on_step_request([this]() {
         sim_.request_step();
     });
@@ -321,6 +325,7 @@ int SimRunner::run() {
     debugger.set_slave_ram(sim_.slave_ram(), sim_.slave_ram_size());
     debugger.set_slave_running(true);
     debugger.set_timing_snapshot(sim_.timing_snapshot());
+    debugger.set_ignored_register("VRAM", "CURSOR_BLINK_FLAG", true);
 
     std::thread sim_thread([this, &debugger, &dashboard]() {
         uint64_t last_steps = sim_.steps_executed();
@@ -357,8 +362,8 @@ int SimRunner::run() {
             // Wir prüfen das TRANSPORT_FLAG_MAY_READ (0x04) im Status-Register.
             // Das Status-Register befindet sich am Anfang des TRANSPORT Segments.
             const uint8_t* ram = static_cast<const uint8_t*>(sim_.slave_ram());
-            if (ram && (ram[SEG_START(TRANSPORT)] & TRANSPORT_FLAG_MAY_READ)) { 
-        uint8_t r_buf[W32DL1414_TOTAL_RAM_SIZE]; // Max possible response size
+            if (ram && (ram[SEG_START(TRANSPORT)] & TRANSPORT_FLAG_MAY_READ)) {
+                uint8_t r_buf[W32DL1414_SEG_RESPONSE_SIZE]; // Response segment size
                 size_t r_len = sizeof(r_buf);
                 if (virt_i2c_read(r_buf, &r_len)) {
                     // Mapping der Response-Struktur (View-Layout)
@@ -383,18 +388,34 @@ int SimRunner::run() {
                 }
             }
 
-            UiTickFrame frame = debugger.last_frame();
-            // Holen der seit dem letzten Frame aufgelaufenen RAM-Änderungen
-            frame.ram_changes = debugger.get_ram_changes();
-            debugger.clear_ram_changes();
+            std::vector<UiTickFrame> queued = debugger.drain_frames();
+            if (queued.empty()) {
+                UiTickFrame frame = debugger.last_frame();
+                frame.ram_changes = debugger.get_ram_changes();
+                debugger.clear_ram_changes();
 
-            frame.ui_fps = current_fps;
+                frame.sda_pin = sim_.get_sda_pin();
+                frame.scl_pin = sim_.get_scl_pin();
+                frame.ui_fps = current_fps;
 
-            char d_buf[128];
-            display_obj_.get_buffer(d_buf);
-            frame.display_buffer.assign(d_buf, 128);
+                char d_buf[128];
+                display_obj_.get_buffer(d_buf);
+                frame.display_buffer.assign(d_buf, 128);
 
-            dashboard.update_frame(frame);
+                dashboard.update_frame(frame);
+            } else {
+                for (auto& f : queued) {
+                    f.sda_pin = sim_.get_sda_pin();
+                    f.scl_pin = sim_.get_scl_pin();
+                    f.ui_fps = current_fps;
+
+                    char d_buf[128];
+                    display_obj_.get_buffer(d_buf);
+                    f.display_buffer.assign(d_buf, 128);
+
+                    dashboard.update_frame(f);
+                }
+            }
             std::this_thread::sleep_for(16ms); // 60 FPS ist ausreichend und schont den Speicher
         }
     });
